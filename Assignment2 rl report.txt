@@ -1,0 +1,686 @@
+================================================================================
+  ASSIGNMENT 2 — MODEL-FREE PREDICTION & CONTROL
+  Name  : Sai Teja Ala
+  Roll  : S20230010011
+  Course: Reinforcement Learning | IIIT Sri City
+================================================================================
+
+Note: This assignment I had used miniconda env(pacakges include pandas,matplotlib,tkinter)
+────────────────────────────────────────────────────────────────────────────────
+SECTION 1 — ASSUMPTIONS
+────────────────────────────────────────────────────────────────────────────────
+
+1.  ENVIRONMENT EXTENSION FROM ASSIGNMENT 1
+    - Assignment 2 is a direct extension of the Robot Vacuum environment
+      defined in Assignment 1 (Dynamic Programming on 5x5 GridWorld).
+    - In Assignment 1, the model (transitions and rewards) was fully known
+      and DP algorithms (Value Iteration, Policy Iteration) were used.
+    - In Assignment 2, the model is treated as UNKNOWN. The agent must learn
+      purely through interaction — no transition probabilities are given.
+
+2.  ENVIRONMENT STRUCTURE
+    - Grid size       : 5x5 (25 positions)
+    - Dirt locations  : 4 fixed cells — (0,2), (1,4), (3,1), (4,3)
+    - Start position  : (0,0)
+    - State space     : (row, col, frozenset_of_remaining_dirt)
+    - Total states    : 25 positions x 2^4 dirt configs = 400 states
+    - Action space    : {UP=0, DOWN=1, LEFT=2, RIGHT=3, CLEAN=4}
+    - Discount factor : gamma = 0.9 (default, adjustable)
+
+3.  REWARD STRUCTURE (same as Assignment 1)
+    +10   : Successfully cleaning a dirt cell (CLEAN action on dirt)
+    -1    : Each movement step (encourages efficiency)
+    -5    : Hitting a wall (agent tries to move outside grid)
+    +50   : Task completion bonus (all 4 dirt cells cleaned)
+    -2    : Useless CLEAN action (no dirt at current position)
+
+4.  EPISODE TERMINATION
+    - NON-EPISODIC in the traditional sense: the episode ends ONLY when
+      ALL dirt has been cleaned (done = True).
+    - There is no step limit — the agent runs until it cleans everything.
+    - This makes exploration crucial; random agents can take thousands of steps.
+
+5.  MODEL-FREE ASSUMPTION
+    - The agent has NO knowledge of transition probabilities P(s'|s,a).
+    - The agent has NO knowledge of the reward function R(s,a).
+    - All learning happens from (state, action, reward, next_state) tuples
+      collected by interacting with the environment.
+
+6.  TABULAR REPRESENTATION
+    - Q-values are stored in a Python dictionary: Q[(state, action)] = float
+    - V-values (for TD prediction) similarly stored as V[state] = float
+    - Default Q/V value for unseen states is 0.0.
+
+7.  EXPLORATION STRATEGY
+    - All control algorithms use epsilon-greedy exploration.
+    - With probability epsilon: random action (explore).
+    - With probability 1-epsilon: argmax Q(s,a) (exploit).
+    - GLIE uses a decaying schedule: epsilon_k = 1/k (episode number k).
+
+8.  HYPERPARAMETER DEFAULTS
+    - Learning rate  alpha   = 0.1
+    - Discount       gamma   = 0.9
+    - Exploration    epsilon = 0.1  (fixed for MC, TD, SARSA variants)
+    - Trace decay    lambda  = 0.8  (for TD(lambda) and SARSA(lambda))
+    - All hyperparameters are adjustable via the GUI sliders.
+
+9.  PREDICTION vs CONTROL
+    - PREDICTION algorithms (MC, TD(0), TD(lambda)) estimate V(s) or Q(s,a)
+      under a FIXED policy (random or epsilon-greedy). Goal = evaluate policy.
+    - CONTROL algorithms (GLIE, SARSA, SARSA(lambda)) improve the policy
+      while estimating Q(s,a). Goal = find optimal policy.
+
+10. ON-POLICY ASSUMPTION
+    - SARSA and SARSA(lambda) are on-policy: they learn Q for the policy
+      they are currently following (epsilon-greedy).
+    - GLIE is on-policy with a provably convergent decaying epsilon.
+    - Monte Carlo methods here are on-policy (first-visit).
+
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 2 — ALGORITHMS
+────────────────────────────────────────────────────────────────────────────────
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ALGORITHM 1 — MONTE CARLO PREDICTION & CONTROL (First-Visit)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Type       : Model-Free, Episodic, Prediction + Control
+Update     : End of episode (batch update)
+Bias/Var   : Zero bias, High variance
+
+CONCEPT:
+  Monte Carlo methods learn from complete episodes. The agent runs a full
+  episode, then computes the return G_t backwards and updates Q(s,a) using
+  the average of all observed returns for that (s,a) pair.
+
+ALGORITHM:
+  Initialize Q(s,a) = 0 for all s, a
+  Initialize returns(s,a) = empty list
+
+  For each episode:
+    1. Generate episode using epsilon-greedy policy:
+       S0, A0, R1, S1, A1, R2, ..., S_T (terminal)
+    2. G = 0
+    3. For t = T-1 down to 0:
+         G = gamma * G + R_{t+1}
+         If (S_t, A_t) is first visit in episode:
+           Append G to returns(S_t, A_t)
+           Q(S_t, A_t) = mean(returns(S_t, A_t))
+    4. Update policy to be epsilon-greedy w.r.t. Q
+
+KEY PROPERTY:
+  - Unbiased estimates (law of large numbers guarantees convergence)
+  - High variance because return G depends on entire trajectory
+  - Cannot learn from incomplete episodes
+  - Needs many episodes to converge in long-horizon tasks like vacuum
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ALGORITHM 2 — TD(0) TEMPORAL DIFFERENCE PREDICTION
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Type       : Model-Free, Online, Prediction
+Update     : Every step (bootstraps from next state)
+Bias/Var   : Some bias, Lower variance than MC
+
+CONCEPT:
+  TD(0) updates V(s) after every single transition using the TD error:
+  delta = R + gamma*V(s') - V(s)
+  This is called bootstrapping — using the current estimate V(s') as a
+  substitute for the true return.
+
+ALGORITHM:
+  Initialize V(s) = 0 for all s
+
+  For each episode:
+    S = initial state
+    While S is not terminal:
+      A = choose action (epsilon-greedy)
+      Take action A, observe R, S'
+      delta = R + gamma*V(S') - V(S)
+      V(S)  = V(S) + alpha * delta
+      S     = S'
+
+TD ERROR:
+  delta_t = R_{t+1} + gamma * V(S_{t+1}) - V(S_t)
+
+KEY PROPERTY:
+  - Lower variance than MC (only depends on one-step reward)
+  - Biased because V(S') is an estimate, not the true value
+  - Can learn online (no need to wait for episode end)
+  - Faster convergence in practice for long episodes
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ALGORITHM 3 — TD(lambda) WITH ELIGIBILITY TRACES
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Type       : Model-Free, Online, Prediction + Control
+Update     : Every step (backward view with traces)
+Bias/Var   : Interpolates between TD(0) [lambda=0] and MC [lambda=1]
+
+CONCEPT:
+  TD(lambda) generalizes TD(0) and MC using eligibility traces E(s).
+  Eligibility traces track how recently and frequently each state was visited.
+  The TD error is propagated back to all recently visited states, weighted
+  by their eligibility trace.
+
+ELIGIBILITY TRACE UPDATE:
+  E(s) = 0 for all s (reset each episode)
+  For each step:
+    E(S_t) = E(S_t) + 1               (accumulating trace)
+    delta   = R + gamma*V(S') - V(S)
+    For all s:
+      V(s)  = V(s)  + alpha * delta * E(s)
+      E(s)  = gamma * lambda * E(s)   (decay all traces)
+
+KEY PROPERTY:
+  - lambda=0 : reduces exactly to TD(0)
+  - lambda=1 : equivalent to every-visit MC
+  - lambda=0.8 (default) : fast credit assignment, low variance
+  - Faster convergence than both TD(0) and MC in practice
+  - Computationally more expensive (updates all states each step)
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ALGORITHM 4 — GLIE (Greedy in the Limit with Infinite Exploration)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Type       : Model-Free, Episodic, Control (Monte Carlo based)
+Update     : End of episode
+Convergence: Provably converges to optimal policy Q*
+
+CONCEPT:
+  GLIE is a Monte Carlo control algorithm with a theoretically motivated
+  epsilon decay schedule. Two conditions must hold for convergence:
+    (i)  Every state-action pair is visited infinitely often
+    (ii) The policy converges to a greedy policy (epsilon_k -> 0)
+
+  The schedule epsilon_k = 1/k satisfies both conditions:
+    - At k=1:    epsilon = 1.0 (fully random, explores everything)
+    - At k=10:   epsilon = 0.1 (mostly greedy)
+    - At k=100:  epsilon = 0.01 (nearly greedy)
+    - As k->inf: epsilon -> 0 (fully greedy, optimal policy)
+
+ALGORITHM:
+  Initialize Q(s,a) = 0 for all s, a
+  k = 0
+
+  For each episode k:
+    epsilon_k = 1 / k
+    Generate episode using epsilon_k-greedy policy
+    For each first-visit (S_t, A_t) in episode:
+      returns(S_t, A_t).append(G_t)
+      Q(S_t, A_t) = mean(returns(S_t, A_t))
+    Policy = epsilon_k-greedy w.r.t Q
+
+KEY PROPERTY:
+  - PROVEN to converge to the optimal Q* (unlike fixed-epsilon methods)
+  - Explores aggressively in early episodes (high epsilon)
+  - Exploits learned knowledge in later episodes (low epsilon)
+  - Trades off exploration vs exploitation automatically
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ALGORITHM 5 — SARSA (On-Policy TD Control)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Type       : Model-Free, Online, On-Policy Control
+Update     : Every step
+Name origin: State-Action-Reward-State-Action (S,A,R,S',A' tuple)
+
+CONCEPT:
+  SARSA learns the action-value function Q(s,a) using on-policy TD updates.
+  "On-policy" means it evaluates and improves the SAME policy it uses to
+  generate behavior (epsilon-greedy). This makes it conservative and safe.
+
+ALGORITHM:
+  Initialize Q(s,a) = 0 for all s, a
+
+  For each episode:
+    S = initial state
+    A = epsilon-greedy(Q, S)
+    While S is not terminal:
+      Take action A, observe R, S'
+      A' = epsilon-greedy(Q, S')
+      Q(S,A) = Q(S,A) + alpha * [R + gamma*Q(S',A') - Q(S,A)]
+      S = S', A = A'
+
+SARSA TD ERROR:
+  delta = R + gamma * Q(S', A') - Q(S, A)
+  (uses the ACTUAL next action A', not the greedy one)
+
+KEY PROPERTY:
+  - On-policy: accounts for exploration in its value estimates
+  - Safer than Q-learning in environments with dangerous states
+  - Converges to optimal policy if epsilon decays appropriately
+  - Lower variance than MC (one-step updates)
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ALGORITHM 6 — SARSA(lambda) (On-Policy TD Control with Eligibility Traces)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Type       : Model-Free, Online, On-Policy Control
+Update     : Every step (eligibility traces on Q(s,a))
+Relation   : Generalizes SARSA (lambda=0) to MC-SARSA (lambda=1)
+
+CONCEPT:
+  SARSA(lambda) extends SARSA by maintaining eligibility traces on Q(s,a)
+  rather than V(s). The TD error from the current step is propagated back
+  to all recently taken (state, action) pairs.
+
+ALGORITHM:
+  Initialize Q(s,a) = 0, E(s,a) = 0 for all s, a
+
+  For each episode:
+    E(s,a) = 0 for all s, a  (reset traces)
+    S = initial state
+    A = epsilon-greedy(Q, S)
+    While S is not terminal:
+      Take action A, observe R, S'
+      A'    = epsilon-greedy(Q, S')
+      delta = R + gamma*Q(S',A') - Q(S,A)
+      E(S,A) = E(S,A) + 1
+      For all (s,a):
+        Q(s,a) = Q(s,a) + alpha * delta * E(s,a)
+        E(s,a) = gamma * lambda * E(s,a)
+      S = S', A = A'
+
+KEY PROPERTY:
+  - Combines benefits of SARSA (on-policy, safe) with eligibility traces
+  - lambda=0 : reduces to one-step SARSA
+  - lambda=1 : forward-view equivalent to MC SARSA
+  - Fastest convergence among all 6 algorithms in practice
+  - Propagates learning credit to all visited (s,a) pairs efficiently
+
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 3 — DISCUSSION
+────────────────────────────────────────────────────────────────────────────────
+
+3.1 PREDICTION vs CONTROL
+──────────────────────────
+Prediction algorithms (MC, TD(0), TD(lambda)) estimate how good the current
+policy is — they compute V(s) or Q(s,a) but do NOT actively improve the policy.
+These are useful for evaluating a given policy's performance.
+
+Control algorithms (GLIE, SARSA, SARSA(lambda)) simultaneously learn Q(s,a)
+AND improve the policy toward the optimal. These are the ones that matter for
+solving the vacuum task — finding the shortest, most efficient cleaning path.
+
+3.2 COMPARISON OF ALGORITHMS
+──────────────────────────────
+
+  Algorithm     | Update   | Bootstrap | Variance | Bias   | Convergence Speed
+  --------------|----------|-----------|----------|--------|-------------------
+  Monte Carlo   | Episode  | No        | High     | Zero   | Slow
+  TD(0)         | Step     | Yes       | Medium   | Some   | Medium
+  TD(lambda)    | Step     | Partial   | Med-Low  | Some   | Medium-Fast
+  GLIE          | Episode  | No        | High     | Zero   | Slow (proven opt)
+  SARSA         | Step     | Yes       | Low      | Some   | Fast
+  SARSA(lambda) | Step     | Partial   | Low      | Some   | Fastest
+
+3.3 WHY SARSA(lambda) CONVERGES FASTEST
+─────────────────────────────────────────
+In the Robot Vacuum environment, the reward signal (+10, +50) is sparse —
+the agent often walks many steps before receiving a positive reward. Eligibility
+traces solve this by propagating reward credit backward through the entire
+trajectory, so every step that led to cleaning a dirt cell is updated
+immediately. Without traces, it takes many episodes for the credit to
+propagate from the goal back to the start.
+
+3.4 WHY MONTE CARLO IS SLOW HERE
+──────────────────────────────────
+MC requires complete episodes. In early training, a random agent takes
+hundreds or thousands of steps to clean all dirt, resulting in very long
+episodes. The high variance (returns depend on full random trajectory)
+means many episodes are needed to get accurate Q estimates. This is the
+worst-case scenario for MC.
+
+3.5 GLIE vs FIXED EPSILON
+───────────────────────────
+Fixed-epsilon SARSA is fast but may not converge to the TRUE optimal policy
+because it always explores (epsilon > 0). GLIE sacrifices speed for a
+theoretical guarantee: epsilon_k = 1/k ensures the agent eventually
+becomes fully greedy, converging to Q*. In practice, GLIE starts slow
+(epsilon=1 = fully random) but becomes near-optimal after ~100 episodes.
+
+3.6 ON-POLICY SAFETY (SARSA vs Q-LEARNING)
+────────────────────────────────────────────
+SARSA is on-policy: Q(S,A) is updated using the action A' actually taken
+(epsilon-greedy). This means SARSA accounts for the possibility of random
+exploration in its value estimates, making it conservative.
+Q-learning (off-policy) always uses max_a Q(S',a) regardless of what action
+was actually taken, which can lead to overoptimistic estimates in stochastic
+or dangerous environments. For a vacuum robot, SARSA is preferred.
+
+3.7 STATE SPACE OBSERVATIONS
+──────────────────────────────
+The full state space is (row, col, frozenset_of_dirt) = 25 x 16 = 400 states.
+With 5 actions, there are 2000 (state, action) pairs. This is small enough
+for tabular methods to converge in hundreds to a few thousand episodes.
+Scaling to larger grids or more dirt cells would require function approximation
+(e.g., Deep Q-Networks).
+
+3.8 COMPARISON WITH ASSIGNMENT 1 (DP)
+────────────────────────────────────────
+Assignment 1 used Dynamic Programming:
+  - Required full model: P(s'|s,a) and R(s,a,s') known
+  - Value Iteration converged in 8 iterations (0.026 seconds)
+  - Policy Iteration converged in 8 policy updates (0.365 seconds)
+  - Both reached optimal value of 60.00 and 12-step cleaning path
+
+Assignment 2 uses Model-Free RL:
+  - NO model required — agent discovers transitions by interacting
+  - Takes hundreds to thousands of episodes to converge
+  - Final policy quality approaches (but may not exactly match) DP optimum
+  - More practical: works in real-world settings where model is unknown
+
+Trade-off: DP is faster and exact but requires a known model.
+           Model-free RL is slower and approximate but works without a model.
+
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 4 — SOURCE CODE
+────────────────────────────────────────────────────────────────────────────────
+
+NOTE: Full GUI source is in gridworld_vacuum_gui.py
+      Below is the core algorithm and environment logic.
+
+──────────────────────────────────────
+ENVIRONMENT
+──────────────────────────────────────
+
+DIRT_POSITIONS = [(0, 2), (1, 4), (3, 1), (4, 3)]
+
+class RobotVacuumEnv:
+    N_ACTIONS  = 5
+    ACT_ARROW  = {0:"up", 1:"dn", 2:"lt", 3:"rt", 4:"cl"}
+
+    def __init__(self, size=5):
+        self.size          = size
+        self.start         = (0, 0)
+        self._initial_dirt = set(DIRT_POSITIONS)
+
+    def reset(self):
+        self.pos  = self.start
+        self.dirt = set(self._initial_dirt)
+        return self._obs()
+
+    def _obs(self):
+        return (self.pos[0], self.pos[1], frozenset(self.dirt))
+
+    def step(self, action):
+        x, y = self.pos
+        prev = (x, y)
+        if   action == 0: x = max(x - 1, 0)
+        elif action == 1: x = min(x + 1, self.size - 1)
+        elif action == 2: y = max(y - 1, 0)
+        elif action == 3: y = min(y + 1, self.size - 1)
+
+        hit_wall = (action in range(4)) and ((x, y) == prev)
+        self.pos = (x, y)
+
+        reward  = -1
+        cleaned = False
+        if hit_wall:
+            reward = -5
+        elif action == 4:
+            if self.pos in self.dirt:
+                self.dirt.discard(self.pos)
+                reward  = 10
+                cleaned = True
+            else:
+                reward = -2
+
+        done = (len(self.dirt) == 0)
+        if done:
+            reward += 50
+        return self._obs(), reward, done, cleaned
+
+
+──────────────────────────────────────
+HELPER FUNCTIONS
+──────────────────────────────────────
+
+def get_q(Q, state, action):
+    return Q.get((state, action), 0.0)
+
+def eps_greedy(Q, state, epsilon, n=5):
+    if random.random() < epsilon:
+        return random.randint(0, n - 1)
+    return int(np.argmax([get_q(Q, state, a) for a in range(n)]))
+
+
+──────────────────────────────────────
+ALGORITHM 1: MONTE CARLO
+──────────────────────────────────────
+
+class MonteCarloAgent(BaseAgent):
+    name = "Monte Carlo"
+
+    def __init__(self):
+        super().__init__()
+        self.returns = {}
+        self._buf    = []
+
+    def reset_episode(self):
+        self._buf = []
+
+    def update(self, state, action, reward, next_state, done):
+        self._buf.append((state, action, reward))
+
+    def on_episode_end(self):
+        G, visited = 0.0, set()
+        for s, a, r in reversed(self._buf):
+            G = r + self.gamma * G
+            if (s, a) not in visited:
+                visited.add((s, a))
+                self.returns.setdefault((s, a), []).append(G)
+                self.Q[(s, a)] = float(np.mean(self.returns[(s, a)]))
+        self._buf = []
+        super().on_episode_end()
+
+
+──────────────────────────────────────
+ALGORITHM 2: TD(0)
+──────────────────────────────────────
+
+class TD0Agent(BaseAgent):
+    name = "TD(0)"
+
+    def __init__(self):
+        super().__init__()
+        self.V = {}
+
+    def _v(self, s):
+        return self.V.get(s, 0.0)
+
+    def update(self, state, action, reward, next_state, done):
+        # V prediction update
+        target = reward + self.gamma * self._v(next_state) * (1 - int(done))
+        self.V[state] = self._v(state) + self.alpha * (target - self._v(state))
+        # Q control update (SARSA-style)
+        na = eps_greedy(self.Q, next_state, self.epsilon)
+        td = reward + self.gamma * get_q(self.Q, next_state, na) * (1-int(done)) \
+             - get_q(self.Q, state, action)
+        self.Q[(state, action)] = get_q(self.Q, state, action) + self.alpha * td
+
+
+──────────────────────────────────────
+ALGORITHM 3: TD(lambda)
+──────────────────────────────────────
+
+class TDLambdaAgent(BaseAgent):
+    name = "TD(lambda)"
+
+    def __init__(self):
+        self.V = {}
+        super().__init__()
+
+    def reset_episode(self):
+        self.E_v = {}
+        self.E_q = {}
+
+    def _v(self, s):
+        return self.V.get(s, 0.0)
+
+    def update(self, state, action, reward, next_state, done):
+        g, l = self.gamma, self.lmbda
+        # V update with traces
+        dv = reward + g * self._v(next_state) * (1-int(done)) - self._v(state)
+        self.E_v[state] = self.E_v.get(state, 0.0) + 1.0
+        for s in list(self.E_v):
+            self.V[s]    = self._v(s) + self.alpha * dv * self.E_v[s]
+            self.E_v[s] *= g * l
+        # Q update with traces
+        na = eps_greedy(self.Q, next_state, self.epsilon)
+        dq = reward + g * get_q(self.Q, next_state, na) * (1-int(done)) \
+             - get_q(self.Q, state, action)
+        self.E_q[(state, action)] = self.E_q.get((state, action), 0.0) + 1.0
+        for k in list(self.E_q):
+            self.Q[k]    = get_q(self.Q, k[0], k[1]) + self.alpha * dq * self.E_q[k]
+            self.E_q[k] *= g * l
+
+
+──────────────────────────────────────
+ALGORITHM 4: GLIE
+──────────────────────────────────────
+
+class GLIEAgent(BaseAgent):
+    name = "GLIE"
+
+    def __init__(self):
+        super().__init__()
+        self.returns = {}
+        self._buf    = []
+
+    def reset_episode(self):
+        self._buf = []
+
+    def choose(self, state):
+        # epsilon decays as 1/k (episode number k)
+        eps = 1.0 / (self.episode + 1)
+        return eps_greedy(self.Q, state, eps)
+
+    def current_epsilon(self):
+        return 1.0 / (self.episode + 1)
+
+    def update(self, state, action, reward, next_state, done):
+        self._buf.append((state, action, reward))
+
+    def on_episode_end(self):
+        G, visited = 0.0, set()
+        for s, a, r in reversed(self._buf):
+            G = r + self.gamma * G
+            if (s, a) not in visited:
+                visited.add((s, a))
+                self.returns.setdefault((s, a), []).append(G)
+                self.Q[(s, a)] = float(np.mean(self.returns[(s, a)]))
+        self._buf = []
+        super().on_episode_end()
+
+
+──────────────────────────────────────
+ALGORITHM 5: SARSA
+──────────────────────────────────────
+
+class SARSAAgent(BaseAgent):
+    name = "SARSA"
+
+    def update(self, state, action, reward, next_state, done):
+        na  = eps_greedy(self.Q, next_state, self.epsilon)
+        td  = reward + self.gamma * get_q(self.Q, next_state, na) * (1-int(done)) \
+              - get_q(self.Q, state, action)
+        self.Q[(state, action)] = get_q(self.Q, state, action) + self.alpha * td
+
+
+──────────────────────────────────────
+ALGORITHM 6: SARSA(lambda)
+──────────────────────────────────────
+
+class SARSALambdaAgent(BaseAgent):
+    name = "SARSA(lambda)"
+
+    def reset_episode(self):
+        self.E = {}
+
+    def update(self, state, action, reward, next_state, done):
+        na    = eps_greedy(self.Q, next_state, self.epsilon)
+        delta = reward + self.gamma * get_q(self.Q, next_state, na) * (1-int(done)) \
+                - get_q(self.Q, state, action)
+        self.E[(state, action)] = self.E.get((state, action), 0.0) + 1.0
+        for k in list(self.E):
+            self.Q[k]  = get_q(self.Q, k[0], k[1]) + self.alpha * delta * self.E[k]
+            self.E[k] *= self.gamma * self.lmbda
+
+
+──────────────────────────────────────
+TRAINING LOOP (shared across all agents)
+──────────────────────────────────────
+
+def run_episode(agent, env):
+    obs            = env.reset()
+    agent.reset_episode()
+    done           = False
+    total_reward   = 0
+    steps          = 0
+
+    while not done:
+        action             = agent.choose(obs)
+        next_obs, reward, done, _ = env.step(action)
+        agent.update(obs, action, reward, next_obs, done)
+        obs          = next_obs
+        total_reward += reward
+        steps        += 1
+
+    agent.on_episode_end()
+    return total_reward, steps
+
+
+──────────────────────────────────────
+STANDALONE TRAINING (non-GUI)
+──────────────────────────────────────
+
+if __name__ == "__main__":
+    env    = RobotVacuumEnv()
+    agents = [MonteCarloAgent(), TD0Agent(), TDLambdaAgent(),
+              GLIEAgent(), SARSAAgent(), SARSALambdaAgent()]
+
+    for agent in agents:
+        rewards = []
+        for ep in range(500):
+            total_reward, steps = run_episode(agent, env)
+            rewards.append(total_reward)
+        avg = sum(rewards[-50:]) / 50
+        print(f"{agent.name:15s} | Last 50 ep avg reward: {avg:.1f}")
+
+
+────────────────────────────────────────────────────────────────────────────────
+SECTION 5 — KEY EQUATIONS SUMMARY
+────────────────────────────────────────────────────────────────────────────────
+
+Monte Carlo Return:
+  G_t = R_{t+1} + gamma*R_{t+2} + gamma^2*R_{t+3} + ...
+  Q(s,a) = average of all G_t where (S_t,A_t) = (s,a)
+
+TD(0) Update:
+  V(S) <- V(S) + alpha * [R + gamma*V(S') - V(S)]
+  TD error: delta = R + gamma*V(S') - V(S)
+
+TD(lambda) Eligibility Trace:
+  E(s) <- gamma * lambda * E(s)          (decay)
+  E(S_t) <- E(S_t) + 1                  (increment visited)
+  V(s)  <- V(s)  + alpha * delta * E(s) (update all)
+
+GLIE Epsilon Decay:
+  epsilon_k = 1/k  where k = episode number
+
+SARSA Update:
+  Q(S,A) <- Q(S,A) + alpha * [R + gamma*Q(S',A') - Q(S,A)]
+  (A' chosen by epsilon-greedy from Q)
+
+SARSA(lambda) Update:
+  delta  = R + gamma*Q(S',A') - Q(S,A)
+  E(S,A) <- E(S,A) + 1
+  Q(s,a) <- Q(s,a) + alpha * delta * E(s,a)  for all (s,a)
+  E(s,a) <- gamma * lambda * E(s,a)           for all (s,a)
+
+
+Ala Sai Teja  | S20230010011 | Assignment 2 
